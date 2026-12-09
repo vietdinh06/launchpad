@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/network"
@@ -105,10 +106,29 @@ func (d *DockerRuntime) Deploy(ctx context.Context, req runtime.DeployRequest) (
 		}
 	}
 
+	name := ContainerName(req.JobID)
+
+	// A job can be retried after its worker died. The container name is
+	// derived from the job ID, so a previous attempt's container is found
+	// here: adopt it if it is running, otherwise replace it. This keeps
+	// deployment at one container per job.
+	if existing, found, err := d.existing(ctx, name, req.JobID); err != nil {
+		return runtime.Instance{}, err
+	} else if found {
+		if existing.Running {
+			return runtime.Instance{ID: existing.ID}, nil
+		}
+		if _, err := d.client.ContainerRemove(ctx, existing.ID,
+			client.ContainerRemoveOptions{Force: true}); err != nil &&
+			!cerrdefs.IsNotFound(err) {
+			return runtime.Instance{}, fmt.Errorf("remove stale container: %w", err)
+		}
+	}
+
 	resp, err := d.client.ContainerCreate(
 		ctx,
 		client.ContainerCreateOptions{
-			Name: "launchpad-" + req.JobID,
+			Name: name,
 
 			Config: &container.Config{
 				Image: req.ImageRef,
@@ -126,6 +146,12 @@ func (d *DockerRuntime) Deploy(ctx context.Context, req runtime.DeployRequest) (
 	)
 
 	if err != nil {
+		// Another attempt for the same job created it concurrently.
+		if cerrdefs.IsConflict(err) {
+			if existing, found, ierr := d.existing(ctx, name, req.JobID); ierr == nil && found && existing.Running {
+				return runtime.Instance{ID: existing.ID}, nil
+			}
+		}
 		return runtime.Instance{}, fmt.Errorf("create container: %w", err)
 	}
 
@@ -163,6 +189,35 @@ func (d *DockerRuntime) Deploy(ctx context.Context, req runtime.DeployRequest) (
 	return runtime.Instance{
 		ID: resp.ID,
 	}, nil
+}
+
+// ContainerName is the deterministic container name for a deployment job.
+func ContainerName(jobID string) string {
+	return "launchpad-" + jobID
+}
+
+// existing looks up the container a previous attempt of jobID created.
+// A container with that name but another job's label is an error, never adopted.
+func (d *DockerRuntime) existing(ctx context.Context, name, jobID string) (runtime.InstanceStatus, bool, error) {
+	result, err := d.client.ContainerInspect(ctx, name, client.ContainerInspectOptions{})
+	if cerrdefs.IsNotFound(err) {
+		return runtime.InstanceStatus{}, false, nil
+	}
+	if err != nil {
+		return runtime.InstanceStatus{}, false, fmt.Errorf("inspect existing container: %w", err)
+	}
+	c := result.Container
+	if c.Config == nil || c.Config.Labels["launchpad.job_id"] != jobID {
+		return runtime.InstanceStatus{}, false,
+			fmt.Errorf("container %s exists but does not belong to job %s", name, jobID)
+	}
+	status := runtime.InstanceStatus{ID: c.ID}
+	if c.State != nil {
+		status.Running = c.State.Running
+		status.Status = string(c.State.Status)
+		status.ExitCode = c.State.ExitCode
+	}
+	return status, true, nil
 }
 
 func (d *DockerRuntime) Inspect(ctx context.Context, instanceID string) (runtime.InstanceStatus, error) {

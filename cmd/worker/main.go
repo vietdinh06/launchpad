@@ -8,17 +8,18 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moby/moby/client"
 	"github.com/redis/go-redis/v9"
 
 	"launchpad/internal/deployment"
-	"launchpad/internal/runtime"
+	"launchpad/internal/jobs"
 	dockerruntime "launchpad/internal/runtime/docker"
 )
 
@@ -28,7 +29,7 @@ const (
 )
 
 type Worker struct {
-	db       *pgxpool.Pool
+	jobs     *jobs.Store
 	queue    *redis.Client
 	executor *deployment.Executor
 	consumer string
@@ -54,7 +55,6 @@ func run() error {
 	}
 
 	db, err := pgxpool.New(ctx, dbURL)
-
 	if err != nil {
 		return err
 	}
@@ -80,28 +80,38 @@ func run() error {
 	}
 	defer dockerClient.Close()
 
-	rt := dockerruntime.New(dockerClient)
+	store := jobs.NewStore(db)
+	if v := os.Getenv("LAUNCHPAD_JOB_LEASE"); v != "" {
+		lease, err := time.ParseDuration(v)
+		if err != nil || lease < time.Second {
+			return fmt.Errorf("invalid LAUNCHPAD_JOB_LEASE %q", v)
+		}
+		store.Lease = lease
+	}
 
 	worker := &Worker{
-		db:       db,
+		jobs:     store,
 		queue:    queue,
-		executor: deployment.NewExecutor(rt),
+		executor: deployment.NewExecutor(dockerruntime.New(dockerClient)),
 		consumer: uuid.NewString(),
 	}
 
-	// Create the consumer group if it doesn't exist.
-	err = queue.XGroupCreateMkStream(
+	worker.ensureGroup(ctx)
+
+	log.Printf("Launchpad deployment worker %s started (lease %s)",
+		worker.consumer, store.Lease)
+
+	return worker.loop(ctx)
+}
+
+func (w *Worker) ensureGroup(ctx context.Context) {
+	err := w.queue.XGroupCreateMkStream(
 		ctx, streamName, groupName, "0",
 	).Err()
 
-	if err != nil &&
-		!strings.Contains(err.Error(), "BUSYGROUP") {
+	if err != nil && !strings.Contains(err.Error(), "BUSYGROUP") {
 		log.Printf("Redis group setup: %v", err)
 	}
-
-	log.Println("Launchpad deployment worker started")
-
-	return worker.loop(ctx)
 }
 
 func (w *Worker) loop(ctx context.Context) error {
@@ -110,9 +120,9 @@ func (w *Worker) loop(ctx context.Context) error {
 			return nil
 		}
 
-		if err := w.scanPending(ctx); err != nil {
-			log.Printf("scan pending jobs: %v", err)
-		}
+		// PostgreSQL is the source of truth: recover abandoned and
+		// un-notified jobs on every pass, whether or not Redis works.
+		w.reconcile(ctx)
 
 		streams, err := w.queue.XReadGroup(
 			ctx,
@@ -136,6 +146,11 @@ func (w *Worker) loop(ctx context.Context) error {
 
 			log.Printf("Redis read: %v", err)
 
+			// Redis restarted without its data: the group is gone.
+			if strings.Contains(err.Error(), "NOGROUP") {
+				w.ensureGroup(ctx)
+			}
+
 			select {
 			case <-ctx.Done():
 				return nil
@@ -157,7 +172,7 @@ func (w *Worker) loop(ctx context.Context) error {
 
 				if err := w.process(ctx, jobID); err != nil {
 					log.Printf("process job %s: %v", jobID, err)
-					// Leave message unacknowledged.
+					// Leave unacknowledged; the PostgreSQL scan retries.
 					continue
 				}
 
@@ -178,97 +193,68 @@ func (w *Worker) ack(ctx context.Context, messageID string) error {
 	).Err()
 }
 
-func (w *Worker) scanPending(ctx context.Context) error {
-	rows, err := w.db.Query(
-		ctx,
-		`SELECT id
-         FROM deployment_jobs
-         WHERE status = 'pending'
-         ORDER BY created_at, id
-         LIMIT 20`,
-	)
-
+func (w *Worker) reconcile(ctx context.Context) {
+	requeued, failed, err := w.jobs.ReclaimExpired(ctx)
 	if err != nil {
-		return err
+		log.Printf("reclaim expired jobs: %v", err)
+	} else if requeued+failed > 0 {
+		log.Printf("reclaimed expired jobs: %d requeued, %d failed",
+			requeued, failed)
 	}
 
-	var ids []string
-
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return err
-		}
-		ids = append(ids, id)
-	}
-
-	err = rows.Err()
-	rows.Close()
+	ids, err := w.jobs.PendingIDs(ctx, 20)
 	if err != nil {
-		return err
+		log.Printf("scan pending jobs: %v", err)
+		return
 	}
 
 	for _, id := range ids {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return
 		}
-
 		if err := w.process(ctx, id); err != nil {
 			log.Printf("reconcile job %s: %v", id, err)
 		}
 	}
-
-	return nil
 }
 
 func (w *Worker) process(ctx context.Context, jobID string) error {
-	var req runtime.DeployRequest
-
-	err := w.db.QueryRow(ctx,
-		`UPDATE deployment_jobs AS j
-         SET status = 'running',
-             updated_at = NOW()
-         FROM releases AS r
-         WHERE j.id = $1
-           AND j.release_id = r.id
-           AND j.status = 'pending'
-         RETURNING
-             j.id,
-             j.release_id,
-             r.application_id,
-             r.image_ref,
-             r.container_port`,
-		jobID,
-	).Scan(
-		&req.JobID,
-		&req.ReleaseID,
-		&req.ApplicationID,
-		&req.ImageRef,
-		&req.ContainerPort,
-	)
-
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 
+	req, attempt, ok, err := w.jobs.Claim(ctx, jobID, w.consumer)
 	if err != nil {
-		return fmt.Errorf("claim job: %w", err)
+		return err
+	}
+	if !ok {
+		return nil
 	}
 
 	req.HostPort = 0
 	req.NetworkName = "launchpad-proxy"
 	req.Hostname = "deploy-" + req.JobID + ".localhost"
 
-	log.Printf("Deploying job %s, image %s",
-		jobID, req.ImageRef)
+	log.Printf("Deploying job %s (attempt %d), image %s",
+		jobID, attempt, req.ImageRef)
 
-	deployCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	// A shutdown signal must not abort a deployment halfway: finish the
+	// job in hand (bounded by the timeout), then exit.
+	deployCtx, cancel := context.WithTimeout(
+		context.WithoutCancel(ctx), 2*time.Minute,
+	)
+	defer cancel()
 
+	stopHeartbeat := w.heartbeat(deployCtx, cancel, jobID)
 	instance, deployErr := w.executor.Execute(deployCtx, req)
-	cancel()
+	leaseLost := stopHeartbeat()
 
-	status := "succeeded"
+	if leaseLost {
+		log.Printf("job %s: lease lost; leaving it to its new owner", jobID)
+		return nil
+	}
+
+	status := jobs.StatusSucceeded
 	var errorMessage *string
 	var containerID *string
 
@@ -277,11 +263,10 @@ func (w *Worker) process(ctx context.Context, jobID string) error {
 	}
 
 	if deployErr != nil {
-		status = "failed"
+		status = jobs.StatusFailed
 		message := deployErr.Error()
 		errorMessage = &message
-		log.Printf("Deployment %s failed: %v",
-			jobID, deployErr)
+		log.Printf("Deployment %s failed: %v", jobID, deployErr)
 	}
 
 	finishCtx, finishCancel := context.WithTimeout(
@@ -289,32 +274,58 @@ func (w *Worker) process(ctx context.Context, jobID string) error {
 	)
 	defer finishCancel()
 
-	tag, err := w.db.Exec(
-		finishCtx,
-		`UPDATE deployment_jobs
-		SET status = $1,
-			container_id = $2,
-			error_message = $3,
-			updated_at = NOW()
-		WHERE id = $4
-			AND status = 'running'`,
-		status,
-		containerID,
-		errorMessage,
-		jobID,
-	)
-
-	if err != nil {
-		return fmt.Errorf("finish job: %w", err)
+	err = w.jobs.Finish(finishCtx, jobID, w.consumer, status,
+		containerID, errorMessage)
+	if errors.Is(err, jobs.ErrLeaseLost) {
+		log.Printf("job %s: lease lost before finish", jobID)
+		return nil
 	}
-
-	if tag.RowsAffected() != 1 {
-		return fmt.Errorf(
-			"job %s was not in running state", jobID,
-		)
+	if err != nil {
+		return err
 	}
 
 	log.Printf("Job %s finished: %s", jobID, status)
 
 	return nil
+}
+
+// heartbeat renews the job's lease until the returned stop function is
+// called. If the lease is lost it cancels the deployment. stop reports
+// whether the lease was lost.
+func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelFunc, jobID string) func() bool {
+	done := make(chan struct{})
+	var lost atomic.Bool
+	var wg sync.WaitGroup
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(w.jobs.Lease / 3)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				err := w.jobs.Heartbeat(ctx, jobID, w.consumer)
+				if errors.Is(err, jobs.ErrLeaseLost) {
+					lost.Store(true)
+					cancel()
+					return
+				}
+				if err != nil {
+					log.Printf("heartbeat job %s: %v", jobID, err)
+				}
+			}
+		}
+	}()
+
+	return func() bool {
+		close(done)
+		wg.Wait()
+		return lost.Load()
+	}
 }

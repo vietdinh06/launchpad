@@ -29,7 +29,7 @@ The CLI creates a release and queues a deployment through the API. A background 
 - **Dynamic HTTP routing:** Traefik discovers application containers through Docker labels and routes requests to deployment-specific hostnames on a shared entrypoint.
 - **API-backed CLI:** Register and list applications, deploy images, and inspect deployment status from the terminal.
 - **Deployment authentication:** Bearer-token middleware protects state-changing API routes; the CLI supplies the deployment token. Authentication behavior is covered by unit tests.
-- **Operational resilience:** Keep durable job state in PostgreSQL so a worker can reconcile pending work after interruptions.
+- **Operational resilience:** Keep durable job state in PostgreSQL. Workers hold a renewable lease on each job they run; if a worker dies, the lease expires and another worker retries the job (up to 3 attempts), adopting or replacing the container the failed attempt left behind so a job never ends up with two. Jobs whose Redis notification was lost are found by a PostgreSQL scan. `LAUNCHPAD_JOB_LEASE` (default `30s`) sets the lease length.
 
 **Scope:** This is a **single-machine development MVP**, not a production multi-tenant cloud. It does not yet provide automatic HTTPS, custom domains, multi-node scheduling, Kubernetes orchestration, autoscaling, or a hardened security boundary between untrusted applications.
 
