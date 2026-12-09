@@ -33,6 +33,60 @@ The CLI creates a release and queues a deployment through the API. A background 
 
 **Scope:** This is a **single-machine development MVP**, not a production multi-tenant cloud. It does not yet provide automatic HTTPS, custom domains, multi-node scheduling, Kubernetes orchestration, autoscaling, or a hardened security boundary between untrusted applications.
 
+## Measured results
+
+Measured on 2026-12-08 on one machine: Apple M4 (10 cores, 16 GB), Docker 29.8.1, PostgreSQL 16, Redis 7, Traefik v3.6. The deployed image was a locally cached `nginx:alpine`, and each figure is the median of three runs. These are synthetic benchmarks, not production traffic. The scripts, raw results and full tables are in [`benchmarks/`](benchmarks/).
+
+### Deployment throughput
+
+Every deployment was submitted at once. Throughput grows with the number of workers, with no change to the API:
+
+| Workers | Deployments/min | Speedup |
+| --- | --- | --- |
+| 1 | 28.2 | 1.0× |
+| 2 | 55.5 | 2.0× |
+| 4 | 105.8 | 3.8× |
+| 8 | 181.3 | 6.4× |
+| 16 | 321.7 | 11.4× |
+
+- **1,350 deployments**, all succeeded. No job got more than one container, counted in Docker rather than in the database, and every deployment answered HTTP 200 through Traefik.
+- One worker manages about 28 deployments a minute, because each deployment waits 2 seconds before its health check. At 16 workers throughput levels off near 320 a minute.
+
+### Failure recovery
+
+| Scenario | Result |
+| --- | --- |
+| Worker killed (`SIGKILL`) mid-deployment | 5/5 interrupted jobs finished by another worker (about 22 s with a 10 s lease), no orphaned or duplicate containers. Before job leases: 0/3 recovered. |
+| Worker stopped (`SIGTERM`) mid-deployment | 5/5 in-flight jobs finished before the worker exited. Before: 0/3 (marked failed with the container left running). |
+| Redis stopped while 20 jobs were submitted | 20/20 deployed, found by scanning PostgreSQL |
+| Redis data wiped | 10/10 deployed; workers recreate their consumer group |
+| Job written with no Redis notification | 20/20 picked up, median 0.98 s, max 2.2 s |
+| 1,000 notifications for 100 jobs, 8 workers | 100 containers: each job deployed exactly once |
+| 100 concurrent releases of one application | versions 1–100, no gaps or repeats |
+| 100 concurrent requests for one application name | 1 created, 99 rejected with `409 Conflict` |
+
+### API latency
+
+Load generator, 10 seconds per run, no failed requests:
+
+| Endpoint | Concurrent clients | Requests/s | p95 |
+| --- | --- | --- | --- |
+| `GET /deployments/{id}` | 50 | 15,254 | 3.8 ms |
+| `POST /releases/{id}/deployments` | 100 | 7,381 | 16.2 ms |
+| `POST /applications` | 100 | 9,556 | 11.9 ms |
+| `GET /applications` (100 applications) | 100 | 10,858 | 12.0 ms |
+
+### Tests
+
+44 tests, run in CI with the race detector. Integration tests use real PostgreSQL and Docker: concurrent job claiming (64 workers for one job; 8 workers for 200 jobs, each claimed exactly once), lease expiry and retry, a stalled worker unable to overwrite a reclaimed job, and container reuse on retry.
+
+### Known gaps
+
+- A deployment is reported as succeeded once its container is running, even if the app does not answer HTTP (for example, a wrong `container_port` gives a 502).
+- Images are not pulled; only images already on the Docker host can be deployed.
+- While Redis is down, queuing a deployment takes about 1.75 s instead of about 15 ms.
+- Application and release lists are not paginated: listing 10,000 applications takes 365 ms at p95.
+
 ## Architecture
 
 ```mermaid
@@ -292,8 +346,14 @@ Use `./bin/launchpad` when running the locally compiled binary. Name-based deplo
 # Compile packages
 go build ./...
 
-# Run tests
+# Run unit tests
 go test ./...
+
+# Also run the PostgreSQL and Docker integration tests (as CI does).
+# Each test creates and drops its own schema in this database.
+TEST_DATABASE_URL="postgres://launchpad:<password>@localhost:5432/launchpad_test?sslmode=disable" \
+LAUNCHPAD_DOCKER_TESTS=1 \
+go test ./... -race
 
 # Check backing services
 docker compose ps
@@ -331,11 +391,15 @@ launchpad/
 │   └── launchpad/           # API-backed CLI
 ├── internal/
 │   ├── runtime/             # Runtime abstraction and Docker implementation
+│   ├── jobs/                # Deployment job lifecycle: claims, leases, recovery
 │   ├── platform/            # Platform data and logic
-│   └── deployment/          # Deployment execution
+│   ├── deployment/          # Deployment execution
+│   └── testdb/              # Isolated PostgreSQL schemas for integration tests
 ├── migrations/              # PostgreSQL schema changes
+├── benchmarks/              # Throughput, fault-injection and API load scripts and results
 ├── examples/                # Sample containerized applications
-├── compose.yaml             # Local PostgreSQL / Redis / Traefik
+├── .github/workflows/       # CI
+├── docker-compose.yml       # Local PostgreSQL / Redis / Traefik
 ├── go.mod
 └── README.md
 ```
