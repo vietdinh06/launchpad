@@ -1,0 +1,4 @@
+bin/
+logs/
+dup_cmds.txt
+__pycache__/
