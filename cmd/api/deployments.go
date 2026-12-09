@@ -20,7 +20,8 @@ type DeploymentJob struct {
 	ErrorMessage *string   `json:"error_message"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
-	URL			 string		`json:"url,omitempty"`
+	Attempts     int       `json:"attempts"`
+	URL          string    `json:"url,omitempty"`
 }
 
 func (s *Server) createDeployments(w http.ResponseWriter, r *http.Request) {
@@ -108,7 +109,7 @@ func (s *Server) getDeployments(w http.ResponseWriter, r *http.Request) {
 	err := s.db.QueryRow(
 		ctx,
 		`
-		SELECT id, release_id, status, container_id, error_message, created_at, updated_at
+		SELECT id, release_id, status, container_id, error_message, created_at, updated_at, attempts
 		FROM deployment_jobs
 		WHERE id = $1
 		`,
@@ -121,6 +122,7 @@ func (s *Server) getDeployments(w http.ResponseWriter, r *http.Request) {
 		&errorMessage,
 		&job.CreatedAt,
 		&job.UpdatedAt,
+		&job.Attempts,
 	)
 
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -149,5 +151,5 @@ func (s *Server) getDeployments(w http.ResponseWriter, r *http.Request) {
 }
 
 func deploymentURL(jobID string) string {
-	return "https://deploy-" + jobID + ".localhost:8000"
+	return "http://deploy-" + jobID + ".localhost:8000"
 }

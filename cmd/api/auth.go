@@ -1,17 +1,18 @@
 package main
 
 import (
-    "crypto/sha256"
-    "crypto/subtle"
-    "net/http"
-    "strings"
+	"crypto/sha256"
+	"crypto/subtle"
+	"net/http"
+	"strings"
 )
-func requireDeployToken( expectedToken string, next http.HandlerFunc,
+
+func requireDeployToken(expectedToken string, next http.HandlerFunc,
 ) http.HandlerFunc {
-    return func(
-        w http.ResponseWriter,
-        r *http.Request,
-    ) {
+	return func(
+		w http.ResponseWriter,
+		r *http.Request,
+	) {
 
 		authorization := r.Header.Get("Authorization")
 
@@ -31,15 +32,15 @@ func requireDeployToken( expectedToken string, next http.HandlerFunc,
 			prefix,
 		)
 
- 		expectedHash := sha256.Sum256(
-            []byte(expectedToken),
-        )
+		expectedHash := sha256.Sum256(
+			[]byte(expectedToken),
+		)
 
-        receivedHash := sha256.Sum256(
-            []byte(receivedToken),
-        )
+		receivedHash := sha256.Sum256(
+			[]byte(receivedToken),
+		)
 
-		if subtle.ConstantTimeCompare(expectedHash[:], receivedHash[:],) != 1 {
+		if subtle.ConstantTimeCompare(expectedHash[:], receivedHash[:]) != 1 {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}

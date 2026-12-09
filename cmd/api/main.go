@@ -81,7 +81,7 @@ func main() {
 	mux.HandleFunc("GET /applications/{id}", server.getApplication)
 	mux.HandleFunc("POST /applications/{id}/releases", requireDeployToken(deployToken, server.createRelease))
 	mux.HandleFunc("GET /applications/{id}/releases", server.listReleases)
-	mux.HandleFunc("POST /releases/{id}/deployments", requireDeployToken(deployToken,server.createDeployments))
+	mux.HandleFunc("POST /releases/{id}/deployments", requireDeployToken(deployToken, server.createDeployments))
 	mux.HandleFunc("GET /deployments/{id}", server.getDeployments)
 
 	httpServer := &http.Server{

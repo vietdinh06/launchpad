@@ -193,7 +193,7 @@ func (s *Server) listReleases(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.db.Query(
 		ctx,
 		`
-		SELECT id, application_id, version, image_ref, created_at
+		SELECT id, application_id, version, image_ref, created_at, container_port
 		FROM releases
 		WHERE application_id = $1
 		ORDER BY version DESC
@@ -217,6 +217,7 @@ func (s *Server) listReleases(w http.ResponseWriter, r *http.Request) {
 			&release.Version,
 			&release.ImageRef,
 			&release.CreatedAt,
+			&release.ContainerPort,
 		); err != nil {
 			http.Error(w, "database error",
 				http.StatusInternalServerError)
