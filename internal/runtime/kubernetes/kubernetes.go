@@ -9,7 +9,6 @@ import (
 	"launchpad/internal/runtime"
 
 	"github.com/google/uuid"
-	"go.opentelemetry.io/otel/propagation"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -102,9 +101,9 @@ func (r *KubernetesRuntime) Ping(
 }
 
 func (r *KubernetesRuntime) Deploy(ctx context.Context, req runtime.DeployRequest) (runtime.Instance, error) {
-	if err := r.buildDeployment(req); err != nil {
+	if err := validateRequest(req); err != nil {
 		return runtime.Instance{}, fmt.Errorf(
-			"build deployment: %w", err,
+			"validate request: %w", err,
 		)
 	}
 
@@ -276,7 +275,7 @@ func (r *KubernetesRuntime) Inspect(ctx context.Context, id string) (runtime.Ins
 
 	default:
 		for _, condition := range deployment.Status.Conditions {
-			if condition.Type == appsv1.DeploymentProgressing && condition.Status == corev1.ConditionFalse && condition.Reason == "ProgressDeadLineExceeded" {
+			if condition.Type == appsv1.DeploymentProgressing && condition.Status == corev1.ConditionFalse && condition.Reason == "ProgressDeadlineExceeded" {
 				result.Status = "failed"
 			}
 		}

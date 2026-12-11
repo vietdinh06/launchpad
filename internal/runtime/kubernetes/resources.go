@@ -50,7 +50,7 @@ func validateRequest(req runtime.DeployRequest) error {
 	}
 
 	if req.ContainerPort < 1 || req.ContainerPort > 65535 {
-		return fmt.Errorf("invalid container port : %w", req.ContainerPort)
+		return fmt.Errorf("invalid container port: %d", req.ContainerPort)
 	}
 
 	if req.HostPort != 0 {
@@ -299,6 +299,9 @@ func (r *KubernetesRuntime) buildService(deployment *appsv1.Deployment, port int
 		},
 
 		Spec: corev1.ServiceSpec{
+			Type:     corev1.ServiceTypeClusterIP,
+			Selector: deployment.Spec.Selector.MatchLabels,
+
 			Ports: []corev1.ServicePort{
 				{
 					Port:       int32(port),
