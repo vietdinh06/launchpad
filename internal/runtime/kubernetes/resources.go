@@ -279,3 +279,172 @@ func (r *KubernetesRuntime) ensureDeployment(ctx context.Context, req runtime.De
     return created, nil
 
 }
+
+func (r *KubernetesRuntime) buildService (deployment *appsv1.Deployment, port int) *corev1.Service {
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: deployment.Name,
+			Namespace: r.namespace,
+			Labels: deployment.Labels,
+
+			OwnerReferences: []metav1.OwnerReference {
+				{
+					APIVersion: "apps/v1",
+					Kind: "Deployment",
+					Name: deployment.Name,
+					UID: deployment.UID,
+				},
+			},
+		},
+
+		Spec: corev1.ServiceSpec{
+			Ports: []corev1.ServicePort{
+				{
+					Port: int32(port),
+					TargetPort: intstr.FromInt(port),
+					Protocol: corev1.ProtocolTCP,
+				},
+			},
+		},
+	}
+}
+
+func validateService (existing *corev1.Service, desired *corev1.Service) error {
+	if existing.DeletionTimestamp != nil {
+        return fmt.Errorf(
+            "service %s is being deleted",
+            existing.Name,
+        )
+	}
+
+	for key, value := range desired.Labels {
+		if existing.Labels[key] != value {
+			return fmt.Errorf(
+                "service %s has conflicting label %s",
+                existing.Name,
+                key,
+            )
+		}
+	}
+
+	if existing.Spec.Type != corev1.ServiceTypeClusterIP ||
+        existing.Spec.ClusterIP == "None" ||
+        !reflect.DeepEqual(
+            existing.Spec.Selector,
+            desired.Spec.Selector,
+        ) ||
+        !reflect.DeepEqual(
+            existing.Spec.Ports,
+            desired.Spec.Ports,
+        ) {
+
+        return fmt.Errorf(
+            "service %s has conflicting configuration",
+            existing.Name,
+        )
+    }
+
+	expectedOwner := desired.OwnerReferences[0]
+
+	for _, owner := range existing.OwnerReferences {
+		 if owner.UID == expectedOwner.UID &&
+            owner.Name == expectedOwner.Name &&
+            owner.Kind == expectedOwner.Kind &&
+            owner.APIVersion == expectedOwner.APIVersion {
+
+            return nil
+        }
+	}
+
+    return fmt.Errorf(
+        "service %s has conflicting ownership",
+        existing.Name,
+    )
+}
+
+
+func (r *KubernetesRuntime) ensureService(
+    ctx context.Context,
+    deployment *appsv1.Deployment,
+    port int,
+) (*corev1.Service, error) {
+
+    if err := ctx.Err(); err != nil {
+        return nil, err
+    }
+
+    desired := r.buildService(deployment, port)
+
+    services := r.client.CoreV1().
+        Services(r.namespace)
+
+    existing, err := services.Get(
+        ctx,
+        desired.Name,
+        metav1.GetOptions{},
+    )
+
+    if err == nil {
+
+        if err := validateService(
+            existing,
+            desired,
+        ); err != nil {
+            return nil, err
+        }
+
+        return existing, nil
+    }
+
+    if !apierrors.IsNotFound(err) {
+        return nil, fmt.Errorf(
+            "get service: %w", err,
+        )
+    }
+
+    created, err := services.Create(
+        ctx,
+        desired,
+        metav1.CreateOptions{},
+    )
+
+    if apierrors.IsAlreadyExists(err) {
+
+        existing, err = services.Get(
+            ctx,
+            desired.Name,
+            metav1.GetOptions{},
+        )
+
+        if err != nil {
+            return nil, fmt.Errorf(
+                "get concurrently created service: %w",
+                err,
+            )
+        }
+
+        if err := validateService(
+            existing,
+            desired,
+        ); err != nil {
+            return nil, err
+        }
+
+        return existing, nil
+    }
+
+    if err != nil {
+        return nil, fmt.Errorf(
+            "create service: %w", err,
+        )
+    }
+
+    if err := validateService(
+        created,
+        desired,
+    ); err != nil {
+        return nil, err
+    }
+
+    return created, nil
+}
