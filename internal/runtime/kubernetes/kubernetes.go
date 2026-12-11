@@ -1,27 +1,26 @@
-
 package kubernetes
 
-
 import (
-    "context"
-    "fmt"
-    "io"
-    "time"
+	"context"
+	"fmt"
+	"io"
+	"time"
 
-    "launchpad/internal/runtime"
+	"launchpad/internal/runtime"
 
-    "github.com/google/uuid"
+	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/propagation"
 
-    appsv1 "k8s.io/api/apps/v1"
-    corev1 "k8s.io/api/core/v1"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 
-    apierrors "k8s.io/apimachinery/pkg/api/errors"
-    metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-    "k8s.io/apimachinery/pkg/labels"
-    "k8s.io/apimachinery/pkg/util/wait"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/wait"
 
-    "k8s.io/client-go/kubernetes"
-    "k8s.io/client-go/tools/clientcmd"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/clientcmd"
 )
 
 
@@ -105,7 +104,9 @@ func (r *KubernetesRuntime) Ping(
 
 func (r *KubernetesRuntime) Deploy (ctx context.Context, req runtime.DeployRequest) (runtime.Instance, error) {
 	if err := r.buildDeployment(req); err != nil {
-		return runtime.Instance{}, err
+		return runtime.Instance{}, fmt.Errorf(
+            "build deployment: %w", err,
+        )
 	}
 
 	deployment, err := r.ensureDeployment(ctx, req)
@@ -230,4 +231,208 @@ func (r *KubernetesRuntime) getManagedDeployment (ctx context.Context, id string
     }
 
     return deployment, nil
+}
+
+func (r *KubernetesRuntime) Inspect (ctx context.Context, id string) (runtime.InstanceStatus, error) {
+	deployment, err := r.getManagedDeployment(ctx, id)
+
+    if err != nil {
+        return runtime.InstanceStatus{}, fmt.Errorf(
+            "inspect deployment: %w", err,
+        )
+    }
+
+	result := runtime.InstanceStatus{
+		ID: id,
+		Running: false,
+		Status: "pending",
+		ExitCode: -1,
+	}
+
+	desired := int32(1)
+
+	if deployment.Spec.Replicas != nil {
+		desired = *deployment.Spec.Replicas
+	}
+
+	switch {
+		case deployment.DeletionTimestamp != nil:
+        	result.Status = "terminating"
+
+    	case deployment.Status.ObservedGeneration < deployment.Generation:
+        	result.Status = "pending"
+
+		case desired == 0:
+			result.Status = "stopping"
+
+			if deployment.Status.Replicas == 0 {
+				result.Status = "stopped"
+			}
+
+		case deployment.Status.AvailableReplicas >= desired && deployment.Status.UpdatedReplicas >= desired:
+			result.Running = true
+			result.Status = "running"
+
+		case deployment.Status.AvailableReplicas > 0:
+			result.Status = "degraded"
+
+		default:
+			for _, condition := range deployment.Status.Conditions {
+				if condition.Type == appsv1.DeploymentProgressing && condition.Status == corev1.ConditionFalse && condition.Reason == "ProgressDeadLineExceeded" {
+					result.Status = "failed"
+				}
+			}
+	}
+
+	return result, nil
+}
+
+func (r *KubernetesRuntime) Stop (ctx context.Context, id string) error {
+	deployment, err := r.getManagedDeployment(ctx, id)
+
+    if err != nil {
+        return fmt.Errorf(
+            "get deployment for stop: %w", err,
+        )
+    }
+
+	deployments := r.client.AppsV1().Deployments(r.namespace)
+
+	scale, err := deployments.GetScale(ctx, id, metav1.GetOptions{})
+
+	if err != nil {
+        return fmt.Errorf(
+            "get deployment scale: %w", err,
+        )
+    }
+
+	if scale.UID != deployment.UID {
+		return fmt.Errorf(
+            "deployment changed during stop operation",
+        )
+	}
+
+	if scale.Spec.Replicas == 0 {
+		return nil
+	}
+
+	scale.Spec.Replicas = 0
+
+	_, err = deployments.UpdateScale(ctx, id, scale, metav1.UpdateOptions{})
+
+	if err != nil {
+		return fmt.Errorf(
+            "scale deployment to zero: %w", err,
+        )
+	}
+
+	return nil
+}
+
+func (r *KubernetesRuntime) Remove (ctx context.Context, id string) error {
+	deployment, err := r.getManagedDeployment(ctx, id)
+
+    if apierrors.IsNotFound(err) {
+        return nil
+    }
+
+	if err != nil {
+        return fmt.Errorf(
+            "get deployment scale: %w", err,
+        )
+	}
+
+	propagation := metav1.DeletePropagationForeground
+
+	uid := deployment.UID
+
+	err = r.client.AppsV1().Deployments(r.namespace).Delete(ctx, id, metav1.DeleteOptions{
+		PropagationPolicy: &propagation,
+		Preconditions: &metav1.Preconditions{
+			UID: &uid,
+		},
+	})
+
+    if err != nil && !apierrors.IsNotFound(err) {
+        return fmt.Errorf(
+            "remove deployment: %w", err,
+        )
+    }
+
+    return nil
+}
+
+func (r *KubernetesRuntime) Logs (ctx context.Context, id string) (io.ReadCloser, error) {
+	deployment, err := r.getManagedDeployment(ctx, id)
+
+	if err != nil {
+        return nil, fmt.Errorf(
+            "get deployment for logs: %w", err,
+        )
+    }
+
+	selector, err := metav1.LabelSelectorAsSelector(deployment.Spec.Selector)
+
+	if err != nil {
+        return nil, fmt.Errorf(
+            "build pod selector: %w", err,
+        )
+    }
+
+	ownershipSelector := labels.SelectorFromSet(labels.Set{
+		managedByLabel: "launchpad",
+		jobIDLabel: deployment.Labels[jobIDLabel],
+	})
+
+	selector = selector.Add(
+        mustRequirements(ownershipSelector)...,
+    )
+
+	pods, err := r.client.CoreV1().Pods(r.namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: selector.String(),
+	})
+
+    if err != nil {
+        return nil, fmt.Errorf(
+            "list deployment pods: %w", err,
+        )
+    }
+
+	for _, pod := range pods.Items {
+		if pod.DeletionTimestamp != nil {
+			continue
+		}
+
+		if pod.Status.Phase != corev1.PodRunning {
+			continue
+		}
+
+		stream, err := r.client.CoreV1().Pods(r.namespace).GetLogs(
+			pod.Name,
+			&corev1.PodLogOptions{
+				Container: "app",
+				Follow: false,
+			},
+		).Stream(ctx)
+
+		if err != nil {
+            return nil, fmt.Errorf(
+                "retrieve logs: %w", err,
+            )
+        }
+
+        return stream, nil
+
+	}
+
+	return nil, fmt.Errorf(
+        "no running pods found for deployment %s",
+        id,
+    )
+}
+
+func mustRequirements(selector labels.Selector,) labels.Requirements {
+	requirements, _ := selector.Requirements()
+
+	return requirements
 }
