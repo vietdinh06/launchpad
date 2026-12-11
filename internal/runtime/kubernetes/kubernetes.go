@@ -1,16 +1,29 @@
 
 package kubernetes
 
+
 import (
     "context"
     "fmt"
+    "io"
+    "time"
 
     "launchpad/internal/runtime"
 
+    "github.com/google/uuid"
+
+    appsv1 "k8s.io/api/apps/v1"
+    corev1 "k8s.io/api/core/v1"
+
+    apierrors "k8s.io/apimachinery/pkg/api/errors"
     metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+    "k8s.io/apimachinery/pkg/labels"
+    "k8s.io/apimachinery/pkg/util/wait"
+
     "k8s.io/client-go/kubernetes"
     "k8s.io/client-go/tools/clientcmd"
 )
+
 
 type KubernetesRuntime struct {
     client    kubernetes.Interface
@@ -88,4 +101,133 @@ func (r *KubernetesRuntime) Ping(
     }
 
     return nil
+}
+
+func (r *KubernetesRuntime) Deploy (ctx context.Context, req runtime.DeployRequest) (runtime.Instance, error) {
+	if err := r.buildDeployment(req); err != nil {
+		return runtime.Instance{}, err
+	}
+
+	deployment, err := r.ensureDeployment(ctx, req)
+
+	if err != nil {
+		return runtime.Instance{}, fmt.Errorf(
+            "ensure deployment: %w", err,
+        )
+	}
+
+	_, err = r.ensureService(
+        ctx,
+        deployment,
+        req.ContainerPort,
+    )
+
+    if err != nil {
+        return runtime.Instance{}, fmt.Errorf(
+            "ensure service: %w", err,
+        )
+    }
+
+    if err := r.waitForReady(
+        ctx,
+        deployment.Name,
+    ); err != nil {
+
+        return runtime.Instance{}, fmt.Errorf(
+            "wait for deployment %s: %w",
+            deployment.Name,
+            err,
+        )
+    }
+
+	if err := ctx.Err(); err != nil {
+        return runtime.Instance{}, err
+    }
+
+    return runtime.Instance{
+        ID: deployment.Name,
+    }, nil
+}
+
+func (r *KubernetesRuntime) waitForReady (ctx context.Context, name string) error {
+
+	return wait.PollUntilContextTimeout(
+		ctx,
+		2*time.Second,
+		2*time.Minute,
+		true,
+
+		func(ctx context.Context) (bool, error) {
+			deployment, err := r.client.AppsV1().Deployments(r.namespace).Get(ctx, name, metav1.GetOptions{})
+
+			if err != nil {
+				return false, nil
+			}
+
+			if deployment.DeletionTimestamp != nil {
+                return false, fmt.Errorf(
+                    "deployment is being deleted",
+                )
+            }
+
+			if deployment.Status.ObservedGeneration < deployment.Generation {
+				return false, nil
+			}
+
+			for _, condition := range deployment.Status.Conditions {
+ 				if condition.Type ==
+                    appsv1.DeploymentProgressing &&
+                    condition.Status == corev1.ConditionFalse &&
+                    condition.Reason == "ProgressDeadlineExceeded" {
+
+                    return false, fmt.Errorf(
+                        "deployment failed: %s",
+                        condition.Message,
+                    )
+                }
+			}
+
+			desired := int32(1)
+
+			if deployment.Spec.Replicas != nil{
+				desired = *deployment.Spec.Replicas
+			}
+
+			if desired == 0 {
+				return false, fmt.Errorf(
+                    "deployment has been scaled to zero",
+                )
+			}
+
+			ready := deployment.Status.AvailableReplicas >= desired && deployment.Status.ReadyReplicas >= desired
+
+			return ready, nil
+		},
+	)
+}
+
+func (r *KubernetesRuntime) getManagedDeployment (ctx context.Context, id string) (*appsv1.Deployment, error) {
+	deployment, err := r.client.AppsV1().Deployments(r.namespace).Get(ctx, id, metav1.GetOptions{})
+
+	if err != nil {
+		return nil, err
+	}
+
+	jobID := deployment.Labels[jobIDLabel]
+
+	parsed, parseErr := uuid.Parse(jobID)
+
+
+    if parseErr != nil ||
+        parsed.String() != jobID ||
+        deployment.Labels[managedByLabel] != "launchpad" ||
+        deploymentName(jobID) != id {
+
+        return nil, fmt.Errorf(
+            "deployment %s is not managed by launchpad",
+            id,
+        )
+    }
+
+    return deployment, nil
 }

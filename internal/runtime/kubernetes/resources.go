@@ -109,6 +109,7 @@ func (r *KubernetesRuntime) buildDeployment (req runtime.DeployRequest) *appsv1.
 							Ports: []corev1.ContainerPort {
 								{
 									ContainerPort: int32(req.ContainerPort),
+									Protocol: corev1.ProtocolTCP,
 								},
 							},
 
